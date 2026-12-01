@@ -43,7 +43,7 @@ jobs:
           echo "→ 有命中不阻断：这是审计清单，不是判决（见 docs/engineering.md）"
           echo "→ 判断规则：命中数 > 0 不代表代码错，只代表这些位置需要人工核对。"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: evidence-scan
