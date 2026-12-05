@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,7 +62,14 @@ class ChatResponse:
 
 
 class LLMGateway:
-    """网关本体。线程不安全——单进程本地使用，并发由 M5 的退避层在上游侧处理。"""
+    """网关本体。
+
+    并发口径（2026-12-04 更正，见 notes/five-questions-2026-12-04.md 第 3 条）：
+    `serve()` 用 `http.server.ThreadingHTTPServer`，所以本类会被多线程同时调用。
+    trace id 与 span/请求行缓冲是**每线程一份**（`self._tls`），可以并发用；
+    但 `self.breaker`、`self.idem_index` 等实例状态仍是共享的，换真后端前要确认
+    它们各自的线程安全性（当前 `idem_index` 实际未被使用，只是兜底缓存）。
+    """
 
     def __init__(self, db_path: Path, client: OllamaClient,
                  routes: dict[str, dict] | None = None,
@@ -70,8 +78,11 @@ class LLMGateway:
         self.client = client
         self.breaker = breaker
         self._trace_on = True
-        self._current_trace = ""
         self._trace_base = 0
+        # 每个线程一份 trace id 与 span 缓冲：serve() 用的是 ThreadingHTTPServer，
+        # 共享实例属性会让并发请求的 span 串到别人的 trace 上（实测 200 并发请求里
+        # 37 条 trace 的 span 数 != 2、7 条 trace 直接丢失）。
+        self._tls = threading.local()
         self.routes = routes or {
             # route -> 主模型、降级模型、超时意图
             "default": {"primary": "qwen3:8b", "fallback": "llama3.2:3b"},
@@ -137,19 +148,29 @@ class LLMGateway:
     # ------------------------------------------------------------ 主流程
 
     def chat(self, req: ChatRequest) -> ChatResponse:
+        """对外入口：单次请求的 span 在返回前一次性落盘（成功/异常都不漏）。"""
+        try:
+            return self._chat(req)
+        finally:
+            self._flush_spans()
+
+    def _chat(self, req: ChatRequest) -> ChatResponse:
         wall = C.now_ms_wall()
         mono = C.monotonic_ms()
         rid = f"req_{uuid.uuid4().hex[:12]}"
         key = req.idempotency_key or f"auto-{rid}"
         # span 追踪开关：默认开。热路径关掉可省两次 SQLite IO。
         self._trace_on = True
-        self._current_trace = f"tr_{uuid.uuid4().hex[:10]}"
+        self._tls.trace = f"tr_{uuid.uuid4().hex[:10]}"
+        self._tls.buf = []
         self._trace_base = mono
         if self._trace_on:
             self._span("cache", mono, 0, "started", {"idempotency_key": key})
 
         # 1) 幂等：同 key 已成功过 → 直接返回首个结果（0 token 成本）
-        first = self._lookup_idem(key)
+        #    只查调用方显式给的 key：自动 key 是 `auto-{新 uuid}`，永远不可能命中，
+        #    每次请求白搭一次 SELECT + 一次 open，还让「不用幂等」的请求凭空依赖存储。
+        first = self._lookup_idem(req.idempotency_key) if req.idempotency_key else None
         if first is not None:
             replayed = self._replay(first, req.model)
             if replayed is not None:
@@ -289,38 +310,51 @@ class LLMGateway:
         """
         if not self._trace_on:
             return
-        sid = f"{self._current_trace}-{name}"
-        now = C.monotonic_ms()
+        trace = getattr(self._tls, "trace", "")
+        sid = f"{trace}-{name}"
+        buf = getattr(self._tls, "buf", None)
+        if buf is None:
+            buf = self._tls.buf = []
+        buf.append((sid, trace, None, "", name, "gateway",
+                    start_off, start_off + duration_ms, duration_ms, status,
+                    C.json_dumps(attrs or {})))
+
+    def _flush_spans(self) -> None:
+        """把本线程攒下的 span + 请求行一次事务写盘（一条 chat 一次 commit）。"""
+        buf = getattr(self._tls, "buf", None)
+        rec = getattr(self._tls, "rec", None)
+        if not buf and rec is None:
+            return
+        rows, self._tls.buf = buf or [], []
+        self._tls.rec = None
         try:
             with C.db(self.db_path) as conn:
-                conn.execute(
-                    """INSERT OR REPLACE INTO span
-                       (span_id, trace_id, parent_id, request_id, name, kind,
-                        start_mono, end_mono, duration_ms, status, attrs)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                    (sid, self._current_trace, None, "", name, "gateway",
-                     start_off, start_off + duration_ms, duration_ms, status,
-                     C.json_dumps(attrs or {})),
-                )
+                if rows:
+                    conn.executemany(
+                        """INSERT OR REPLACE INTO span
+                           (span_id, trace_id, parent_id, request_id, name, kind,
+                            start_mono, end_mono, duration_ms, status, attrs)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?)""", rows)
+                if rec is not None:
+                    conn.execute(
+                        """INSERT OR REPLACE INTO gateway_request
+                           (request_id, idempotency_key, ts_wall, ts_mono, route, model,
+                            content, prompt_tokens, completion_tokens, total_tokens,
+                            latency_ms, status, http_status, error_kind, cost_usd,
+                            cache_hit, replay_of)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rec)
                 conn.commit()
         except Exception:
-            # 可观测性绝不能拖垮业务：span 写失败只降级，不影响返回
+            # 可观测性绝不能拖垮业务：落盘失败只降级，不影响返回
             pass
 
     def _record(self, wall, mono, resp, key) -> None:
-        with C.db(self.db_path) as conn:
-            conn.execute(
-                """INSERT OR REPLACE INTO gateway_request
-                   (request_id, idempotency_key, ts_wall, ts_mono, route, model, content,
-                    prompt_tokens, completion_tokens, total_tokens, latency_ms,
-                    status, http_status, error_kind, cost_usd, cache_hit, replay_of)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (resp.request_id, key, wall, mono, resp.route, resp.model, resp.content,
-                 resp.prompt_tokens, resp.completion_tokens, resp.total_tokens,
-                 resp.latency_ms, resp.status, resp.http_status, resp.error_kind,
-                 resp.cost_usd, 1 if resp.cache_hit else 0, resp.replay_of),
-            )
-            conn.commit()
+        """请求行也先入本线程缓冲，与 span 一起在 chat() 收尾时一次事务提交。"""
+        self._tls.rec = (resp.request_id, key, wall, mono, resp.route, resp.model,
+                         resp.content, resp.prompt_tokens, resp.completion_tokens,
+                         resp.total_tokens, resp.latency_ms, resp.status,
+                         resp.http_status, resp.error_kind, resp.cost_usd,
+                         1 if resp.cache_hit else 0, resp.replay_of)
 
 
 # ---------------------------------------------------------------- OpenAI 兼容端点

@@ -1,6 +1,13 @@
 # tests/
 
-这个目录**有意留空**——本仓库不跑 pytest / unittest 单元测试。
+这个目录原本**有意留空**——验证主要靠 `make smoke-offline`，本仓库不用 pytest。
+
+2026-12-04 起这里有两个 stdlib `unittest` 文件（见五问报告第 1/3 条），可用 `make unit-test` 跑：
+
+- `test_gateway_spans.py` —— 网关 span 在返回前落盘、并发不串 trace、落盘失败只降级、幂等查询 fail-closed
+- `test_common_stats.py` —— `bootstrap_ci` 只接受 mean/median，未知分位点报错而不是静默给中位数
+
+它们覆盖的是**冒烟跑不到的契约**（时序与并发），不是把冒烟重写一遍。
 
 ## 那怎么验证？
 
@@ -17,6 +24,7 @@ make scan            # 跨仓"无证据数字"扫描（审计用，不阻断）
 | `smoke-offline` | 遍历 `src/` 下模块，逐个以 `--smoke` 运行，超时 600s | 是 |
 | `gates` | 上述冒烟 + `compileall` 静态编译 + `tools/check_contract.py` 契约检查 + `scan` | 是 |
 | `scan` | 扫描仓库内"没有证据支撑的数字"（审计用途） | 否 |
+| `unit-test` | 跑 `tests/` 下两个 unittest（网关落盘契约 / 统计口径） | 是（退出码） |
 
 ## 为什么不用 tests/ 放 pytest？
 

@@ -19,7 +19,7 @@ MODULES   := $(sort $(wildcard $(SRC_DIR)/m[0-9]*.py))
 # 需要真实外部依赖的模块：M6（docker+postgres）及其 drift 变体
 NEEDS_DOCKER := $(SRC_DIR)/m6_etl.py
 
-.PHONY: help smoke smoke-offline gates scan clean deps demo demo-build demo-test
+.PHONY: help smoke smoke-offline gates scan clean deps demo demo-build demo-test unit-test
 
 ## help: 默认 target，列出所有命令
 help:
@@ -100,6 +100,11 @@ demo-build:
 ## demo-test: Demo 契约测试（stdlib only）
 demo-test:
 	@$(PY) -m unittest demo/test_demo.py -v
+
+## unit-test: 跑 tests/ 下的 unittest（网关 span 落盘契约 + 统计口径；见 tests/README.md）
+unit-test:
+	@$(PY) tests/test_gateway_spans.py -v
+	@$(PY) tests/test_common_stats.py -v
 
 ## clean
 clean:
