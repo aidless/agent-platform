@@ -18,6 +18,7 @@ import json
 import os
 import random
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -224,7 +225,7 @@ CREATE TABLE IF NOT EXISTS etl_quality (
 
 
 _DDL_READY: set[str] = set()
-_WAL_READY: set[str] = set()
+_INIT_LOCK = threading.Lock()
 
 
 @contextmanager
@@ -235,21 +236,26 @@ def db(path: Path, fresh: bool = False) -> Iterator[sqlite3.Connection]:
     每次 open 都跑一遍等于给每个 span 白付一次 fsync（见 notes 五问第 1 条）。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    if fresh and path.exists():
-        path.unlink()
-        _DDL_READY.discard(str(path.resolve()))
-    conn = sqlite3.connect(str(path))
-    conn.row_factory = sqlite3.Row
     key = str(path.resolve())
-    if key not in _WAL_READY:          # WAL 是文件级持久属性，设过就不用每次再设
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.commit()
-        _WAL_READY.add(key)
-    conn.execute("PRAGMA foreign_keys=ON")
-    if key not in _DDL_READY:
-        conn.executescript(DDL)
-        conn.commit()
-        _DDL_READY.add(key)
+    # Serialize first-use setup only. Do not hold this lock while the caller
+    # runs queries, waits on an upstream or opens another connection.
+    with _INIT_LOCK:
+        if fresh or not path.exists():
+            _DDL_READY.discard(key)
+            if fresh:
+                path.unlink(missing_ok=True)
+        conn = sqlite3.connect(str(path))
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
+            if key not in _DDL_READY:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.executescript(DDL)
+                conn.commit()
+                _DDL_READY.add(key)
+        except BaseException:
+            conn.close()
+            raise
     try:
         yield conn
     finally:
