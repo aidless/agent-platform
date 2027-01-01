@@ -30,6 +30,9 @@ jobs:
       - name: deps (none required)
         run: python3 -c "import sys; print(sys.version)"
 
+      - name: Gateway and database regression tests
+        run: make unit-test
+
       - name: make smoke-offline
         run: make smoke-offline
 

@@ -103,6 +103,7 @@ demo-test:
 
 ## unit-test: 跑 tests/ 下的 unittest（网关 span 落盘契约 + 统计口径；见 tests/README.md）
 unit-test:
+	@$(PY) -m unittest discover -s tests -p test_db_init.py -v
 	@$(PY) tests/test_gateway_spans.py -v
 	@$(PY) tests/test_common_stats.py -v
 

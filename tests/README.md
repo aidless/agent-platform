@@ -2,8 +2,9 @@
 
 这个目录原本**有意留空**——验证主要靠 `make smoke-offline`，本仓库不用 pytest。
 
-2026-12-04 起这里有两个 stdlib `unittest` 文件（见五问报告第 1/3 条），可用 `make unit-test` 跑：
+这里有三个 stdlib `unittest` 文件（见五问报告第 1/3 条），可用 `make unit-test` 跑：
 
+- `test_db_init.py` —— 多线程首次打开数据库只初始化一次，重建后仍启用 WAL 和外键
 - `test_gateway_spans.py` —— 网关 span 在返回前落盘、并发不串 trace、落盘失败只降级、幂等查询 fail-closed
 - `test_common_stats.py` —— `bootstrap_ci` 只接受 mean/median，未知分位点报错而不是静默给中位数
 
