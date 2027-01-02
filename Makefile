@@ -18,7 +18,7 @@ MODULES   := $(sort $(wildcard $(SRC_DIR)/m[0-9]*.py))
 NEEDS_DOCKER := $(SRC_DIR)/m4b_os_sandbox.py $(SRC_DIR)/m6_etl.py
 OFFLINE := $(filter-out $(NEEDS_DOCKER),$(MODULES))
 
-.PHONY: help smoke smoke-offline gates scan clean deps demo demo-build demo-test
+.PHONY: help smoke smoke-offline gates scan clean deps demo demo-build demo-test unit-test
 
 ## help: 默认 target
 help:
@@ -104,6 +104,12 @@ demo-build:
 ## demo-test
 demo-test:
 	@$(PY) -m unittest demo/test_demo.py -v
+
+## unit-test: 跑 tests/ 下的 unittest（网关 span 落盘契约 + 统计口径；见 tests/README.md）
+unit-test:
+	@$(PY) -m unittest discover -s tests -p test_db_init.py -v
+	@$(PY) tests/test_gateway_spans.py -v
+	@$(PY) tests/test_common_stats.py -v
 
 ## clean
 clean:

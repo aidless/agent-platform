@@ -18,6 +18,7 @@ import json
 import os
 import random
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -223,18 +224,38 @@ CREATE TABLE IF NOT EXISTS etl_quality (
 """
 
 
+_DDL_READY: set[str] = set()
+_INIT_LOCK = threading.Lock()
+
+
 @contextmanager
 def db(path: Path, fresh: bool = False) -> Iterator[sqlite3.Connection]:
-    """打开（必要时创建）SQLite。fresh=True 时先删除旧文件，便于可复现跑批。"""
+    """打开（必要时创建）SQLite。fresh=True 时先删除旧文件，便于可复现跑批。
+
+    DDL 每个 db 文件在本进程只执行一次：`executescript` 会隐式提交，热路径上
+    每次 open 都跑一遍等于给每个 span 白付一次 fsync（见 notes 五问第 1 条）。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    if fresh and path.exists():
-        path.unlink()
-    conn = sqlite3.connect(str(path))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.executescript(DDL)
-    conn.commit()
+    key = str(path.resolve())
+    # Serialize first-use setup only. Do not hold this lock while the caller
+    # runs queries, waits on an upstream or opens another connection.
+    with _INIT_LOCK:
+        if fresh or not path.exists():
+            _DDL_READY.discard(key)
+            if fresh:
+                path.unlink(missing_ok=True)
+        conn = sqlite3.connect(str(path))
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
+            if key not in _DDL_READY:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.executescript(DDL)
+                conn.commit()
+                _DDL_READY.add(key)
+        except BaseException:
+            conn.close()
+            raise
     try:
         yield conn
     finally:
@@ -281,9 +302,12 @@ def bootstrap_ci(xs: Sequence[float], stat="mean", n: int = 2000, alpha: float =
     """确定性 bootstrap 置信区间。样本 < 3 时返回 (0,0) 并调用方应拒绝解读。"""
     if len(xs) < 3:
         return (0.0, 0.0)
+    if stat not in ("mean", "median"):
+        # 旧实现里非 "mean" 一律落到 percentile(a, 0.5)：想要 p95/p99 会**静默**拿到中位数，
+        # 报告里就多一个「p95」标签下的 p50 数字。宁可报错。
+        raise ValueError(f"unknown stat {stat!r}, expected 'mean' or 'median'")
     r = rng(seed)
-    fn = (lambda a: sum(a) / len(a)) if stat == "mean" else (
-        lambda a: percentile(a, q if (q := 0.5) is not None else 0.5))
+    fn = (lambda a: sum(a) / len(a)) if stat == "mean" else (lambda a: percentile(a, 0.5))
     n_ = len(xs)
     stats = []
     for _ in range(n):

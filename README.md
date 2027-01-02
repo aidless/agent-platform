@@ -147,3 +147,5 @@ framework-agent/           单独的离线练习，不计入上面 11 个模块�
 ```
 
 License: MIT。
+
+[Earlier technical notes and dated results](https://github.com/aidless/agent-platform/blob/f2bb16a3c97ba8cc04421657b09c2013d44c4bc0/README.md)
